@@ -1,33 +1,99 @@
-from fastapi import FastAPI, HTTPException
-from app.schemas import PostCreate
+from fastapi import FastAPI, HTTPException, File, UploadFile, Form, Depends
+from app.schemas import PostCreate, PostResponse
+from app.db import create_db_and_tables, get_async_session, Post
+from sqlalchemy.ext.asyncio import AsyncSession
+from contextlib import asynccontextmanager
+from sqlalchemy import select
+from app.images import imagekit
+import shutil
+import os
+import uuid
+import tempfile
 
-app = FastAPI()
 
-text_post = {1: {"title": "Quotte", "content": "Programs must bbe written for people to rread, and only incidentally for machines to execute."},
-             2: {"title": "Mini Announcement", "content": "We are launching our new product next week! Stay tuned for more details."},
-             3: {"title": "Event Invitation", "content": "Join us for our annual company picnic on Saturday, June 15th at Central Park. Food and fun for the whole family!"},
-             4: {"title": "Job Opening", "content": "We are hiring a software engineer with experience in Python and FastAPI. Apply now to join our dynamic team!"},
-             5: {"title": "Product Update", "content": "Our latest software update includes new features and improvements to enhance your user experience. Check it out now!"},
-             6: {"title": "Customer Testimonial", "content": "I have been using this product for a month now and it has exceeded my expectations. Highly recommend it to anyone looking for a reliable solution."},
-              7: {"title": "Industry News", "content": "The tech industry is rapidly evolving with new advancements in AI and machine learning. Stay informed with our latest news and insights."},
-              8: {"title": "Company Milestone", "content": "We are proud to announce that we have reached 1 million users! Thank you for your support and trust in our product."},
-              9: {"title": "Community Engagement", "content": "We value our community and encourage you to share your feedback and ideas with us. Together, we can create a better product for everyone."},
-              10: {"title": "Special Offer", "content": "For a limited time, we are offering a 20% discount on all our products. Use code SAVE20 at checkout to take advantage of this exclusive deal!"}}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await create_db_and_tables()
+    yield
 
-@app.get("/posts")
-def get_all_posts(limit: int = None):
-    if limit:
-        return list(text_post.values())[:limit]
-    return text_post
+app = FastAPI(lifespan=lifespan)
 
-@app.get("/posts/{id}")
-def get_post(id: int):
-    if id not in text_post:
-        raise HTTPException(status_code=404, detail="Post not found")
-    return text_post.get(id)
+@app.post("/upload")
+async def upload_file(
+    file: UploadFile =  File(...),
+    caption: str = Form(""),
+    session: AsyncSession = Depends(get_async_session)
+):
+    temp_file_path = None
 
-@app.post("/posts")
-def create_post(post: PostCreate):
-    new_post = {"title": post.title, "content": post.content}
-    text_post[max(text_post.keys()) + 1] = new_post
-    return new_post
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1]) as temp_file:
+            temp_file_path = temp_file.name
+            shutil.copyfileobj(file.file, temp_file)
+
+            with open(temp_file_path, "rb") as upload_stream:
+                upload_result = imagekit.files.upload(
+                    file=upload_stream,
+                    file_name=file.filename,
+                    use_unique_file_name=True,
+                    tags=["backend-upload"]
+                )
+
+            if not upload_result.url:
+                raise HTTPException(status_code=502, detail="Image upload failed")
+
+            post = Post(
+                caption=caption,
+                url=upload_result.url,
+                file_type="video" if file.content_type.startswith("video/") else "image",
+                file_name=upload_result.name
+            )
+            session.add(post)
+            await session.commit()
+            await session.refresh(post)
+            return post
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.unlink(temp_file_path)
+        file.file.close()
+
+
+@app.get("/feed")
+async def gett_feed(
+    session: AsyncSession = Depends(get_async_session)
+):
+    result = await session.execute(select(Post).order_by(Post.created_at.desc()))
+    posts = [row[0] for row in result.all()]
+
+    posts_data = []
+    for post in posts:
+        posts_data.append(
+            {
+                "id": str(post.id),
+                "caption": post.caption,
+                "url": post.url,
+                "file_type": post.file_type,
+                "file_name": post.file_name,
+                "created_at": post.created_at.isoformat()
+            }
+        )
+    return {"posts": posts_data}
+
+@app.delete("/posts/{post_id}")
+async def delete_post(post_id: str, session: AsyncSession = Depends(get_async_session)):
+    try:
+        post_uuid = uuid.UUID(post_id)
+        result = await session.execute(select(Post).where(Post.id == post_uuid))
+        post = result.scalars().first()
+
+        if not post:
+            raise HTTPException(status_code=404, detail="Post not found")
+        
+        await session.delete(post)
+        await session.commit()
+
+        return {"success": True, "message": "Post deleted successfully"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
